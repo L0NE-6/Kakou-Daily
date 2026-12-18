@@ -93,6 +93,17 @@ Authorization: Bearer <KAKOU_WEB_JWT>
 ---
 
 <a id="credentials"></a>
+## 🎯 任务中心
+
+默认在签到成功后继续领取任务中心奖励（`--no-tasks` 可关闭）：
+
+- 签到奖励面板（只读）：`GET /client/checkin/reward?versionId=web`
+- **新人礼包任务**：`GET /user/newbie-gift-pack` → 对 `status=claimable` 的任务
+  `POST /user/newbie-gift-pack/tasks/{key}/claim` → 回读确认
+- **老用户福利**：`GET /welfare` → 对 `state=unclaimed` 的条目 `POST /welfare/{id}/claim` → 回读确认
+- 结果 JSON 增加 `tasks` 字段；领取数量追加到 `message`
+
+
 ## 🔐 凭据与环境变量
 
 ### 账号格式

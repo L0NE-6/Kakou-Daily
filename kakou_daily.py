@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
+from urllib.parse import quote
 
 import requests
 
@@ -26,6 +27,11 @@ PROVIDER = "kakou"
 API_BASE = "https://api.kakouai.com/api/v1"
 CHECKIN_PATH = "/client/checkin"
 PROFILE_PATH = "/user/profile"
+CHECKIN_REWARD_PATH = "/client/checkin/reward"
+NEWBIE_GIFT_PATH = "/user/newbie-gift-pack"
+NEWBIE_TASK_CLAIM_PATH = "/user/newbie-gift-pack/tasks/%s/claim"
+WELFARE_PATH = "/welfare"
+WELFARE_CLAIM_PATH = "/welfare/%s/claim"
 
 TOKENS_ENV = "KAKOU_TOKENS"
 TOKEN_ENV = "KAKOU_TOKEN"
@@ -97,6 +103,7 @@ class RunResult:
     next_checkin_at: str = ""
     username: str = ""
     detail_lines: List[str] = field(default_factory=list)
+    tasks: Optional[Dict[str, Any]] = None
 
     @property
     def ok(self) -> bool:
@@ -119,6 +126,7 @@ class RunResult:
             "next_checkin_at": self.next_checkin_at,
             "username": self.username,
             "details": list(self.detail_lines),
+            "tasks": dict(self.tasks) if isinstance(self.tasks, dict) else None,
         }
 
 
@@ -491,6 +499,31 @@ class KakouClient:
     def checkin(self, account: Account) -> Tuple[int, Any]:
         return self._request(account, "POST", CHECKIN_PATH)
 
+    def checkin_reward(self, account: Account) -> Tuple[int, Any]:
+        return self._request(account, "GET", CHECKIN_REWARD_PATH + "?versionId=web")
+
+    def newbie_gift(self, account: Account) -> Tuple[int, Any]:
+        return self._request(account, "GET", NEWBIE_GIFT_PATH)
+
+    def claim_newbie_task(self, account: Account, key: str) -> Tuple[int, Any]:
+        return self._request(
+            account,
+            "POST",
+            NEWBIE_TASK_CLAIM_PATH % quote(str(key), safe=""),
+            {},
+        )
+
+    def welfare(self, account: Account) -> Tuple[int, Any]:
+        return self._request(account, "GET", WELFARE_PATH)
+
+    def claim_welfare(self, account: Account, item_id: Any) -> Tuple[int, Any]:
+        return self._request(
+            account,
+            "POST",
+            WELFARE_CLAIM_PATH % quote(str(item_id), safe=""),
+            {},
+        )
+
 
 def _claim_amount(payload: Any) -> Optional[Decimal]:
     for source in (unwrap_data(payload), payload):
@@ -514,7 +547,7 @@ def _next_checkin_at(payload: Any) -> str:
     return ""
 
 
-def run_account(
+def _run_account_signin(
     index: int,
     account: Account,
     client: KakouClient,
@@ -690,6 +723,199 @@ def run_account(
         )
 
 
+def _task_claim_ok(status: int, payload: Any) -> bool:
+    if not 200 <= status < 300:
+        return False
+    code = payload_code(payload).upper()
+    return code in {"", "0", "SUCCESS"} and payload.get("flag") is not False
+
+
+def _task_title(task: Dict[str, Any]) -> str:
+    return str(task.get("title") or task.get("name") or task.get("key") or "")
+
+
+def run_task_center(account: Account, client: KakouClient) -> Dict[str, Any]:
+    """完成任务中心可自动领取的部分：新人礼包任务 + 老用户福利 + 签到面板回读。"""
+    summary: Dict[str, Any] = {
+        "ok": True,
+        "claimed": 0,
+        "checkin_reward": {},
+        "newbie": {"tasks_total": 0, "claimable": [], "claimed": [], "confirmed": [], "failed": []},
+        "welfare": {"enabled": False, "items_total": 0, "claimable": [], "claimed": [], "confirmed": [], "failed": []},
+        "errors": [],
+    }
+
+    # 1) 签到奖励面板（只读）：checked_in_today / 连续签到任务状态
+    try:
+        status, payload = client.checkin_reward(account)
+        if is_auth_error(status, payload):
+            summary["ok"] = False
+            summary["errors"].append("checkin_reward: 登录态已失效")
+            return summary
+        data = unwrap_data(payload)
+        data = data if isinstance(data, dict) else {}
+        tasks = data.get("tasks") if isinstance(data.get("tasks"), list) else []
+        summary["checkin_reward"] = {
+            "checked_in_today": bool(data.get("checked_in_today")),
+            "device_claimed_today": data.get("device_claimed_today"),
+            "amount": format_decimal(parse_decimal(data.get("amount"))),
+            "newbie_unified": bool(data.get("newbie_unified")),
+            "tasks": [
+                {
+                    "key": str(item.get("key") or item.get("task_key") or ""),
+                    "title": _task_title(item),
+                    "status": str(item.get("status") or ""),
+                }
+                for item in tasks
+                if isinstance(item, dict)
+            ],
+        }
+    except KakouError as error:
+        summary["checkin_reward"] = {"error": sanitize_message(error, account)}
+
+    # 2) 新人礼包任务：status == claimable 的领取并回读确认
+    try:
+        status, payload = client.newbie_gift(account)
+        if is_auth_error(status, payload):
+            summary["ok"] = False
+            summary["errors"].append("newbie: 登录态已失效")
+            return summary
+        data = unwrap_data(payload)
+        data = data if isinstance(data, dict) else {}
+        tasks = [item for item in (data.get("tasks") or []) if isinstance(item, dict)]
+        newbie = summary["newbie"]
+        newbie["tasks_total"] = len(tasks)
+        newbie["tasks"] = [
+            {"key": str(item.get("key") or ""), "title": _task_title(item), "status": str(item.get("status") or "")}
+            for item in tasks
+        ]
+        claimable = [
+            item for item in tasks
+            if str(item.get("status") or "") == "claimable" and str(item.get("key") or "").strip()
+        ]
+        newbie["claimable"] = [str(item.get("key")) for item in claimable]
+        for item in claimable:
+            key = str(item.get("key"))
+            try:
+                cstatus, cpayload = client.claim_newbie_task(account, key)
+                if _task_claim_ok(cstatus, cpayload):
+                    newbie["claimed"].append(key)
+                else:
+                    newbie["failed"].append(
+                        {
+                            "key": key,
+                            "code": payload_code(cpayload),
+                            "message": sanitize_message(payload_message(cpayload), account),
+                        }
+                    )
+            except KakouError as error:
+                newbie["failed"].append({"key": key, "message": sanitize_message(error, account)})
+        if newbie["claimed"]:
+            try:
+                _, apayload = client.newbie_gift(account)
+                adata = unwrap_data(apayload)
+                adata = adata if isinstance(adata, dict) else {}
+                by_key = {
+                    str(item.get("key")): item
+                    for item in (adata.get("tasks") or [])
+                    if isinstance(item, dict)
+                }
+                for key in newbie["claimed"]:
+                    state = str(by_key.get(key, {}).get("status") or "")
+                    if state in {"claimed", "auto_granted"}:
+                        newbie["confirmed"].append(key)
+            except KakouError:
+                pass
+        summary["claimed"] += len(newbie["claimed"])
+    except KakouError as error:
+        summary["newbie"]["error"] = sanitize_message(error, account)
+
+    # 3) 老用户福利（/welfare）：state == unclaimed 的领取并回读
+    try:
+        status, payload = client.welfare(account)
+        if is_auth_error(status, payload):
+            summary["ok"] = False
+            summary["errors"].append("welfare: 登录态已失效")
+            return summary
+        data = unwrap_data(payload)
+        data = data if isinstance(data, dict) else {}
+        items = [item for item in (data.get("items") or []) if isinstance(item, dict)]
+        welfare = summary["welfare"]
+        welfare["enabled"] = bool(data.get("enabled"))
+        welfare["items_total"] = len(items)
+        claimable = [
+            item for item in items
+            if str(item.get("state") or "") == "unclaimed"
+            and item.get("id") is not None
+            and not (item.get("super_plan_id") and not item.get("super_available"))
+        ]
+        welfare["claimable"] = [str(item.get("id")) for item in claimable]
+        for item in claimable:
+            item_id = item.get("id")
+            try:
+                cstatus, cpayload = client.claim_welfare(account, item_id)
+                if _task_claim_ok(cstatus, cpayload):
+                    welfare["claimed"].append(str(item_id))
+                else:
+                    welfare["failed"].append(
+                        {
+                            "id": str(item_id),
+                            "code": payload_code(cpayload),
+                            "message": sanitize_message(payload_message(cpayload), account),
+                        }
+                    )
+            except KakouError as error:
+                welfare["failed"].append({"id": str(item_id), "message": sanitize_message(error, account)})
+        if welfare["claimed"]:
+            try:
+                _, apayload = client.welfare(account)
+                adata = unwrap_data(apayload)
+                adata = adata if isinstance(adata, dict) else {}
+                by_id = {
+                    str(item.get("id")): item
+                    for item in (adata.get("items") or [])
+                    if isinstance(item, dict)
+                }
+                for item_id in welfare["claimed"]:
+                    if str(by_id.get(item_id, {}).get("state") or "") == "claimed":
+                        welfare["confirmed"].append(item_id)
+            except KakouError:
+                pass
+        summary["claimed"] += len(welfare["claimed"])
+    except KakouError as error:
+        summary["welfare"]["error"] = sanitize_message(error, account)
+
+    return summary
+
+
+def run_account(
+    index: int,
+    account: Account,
+    client: KakouClient,
+    query_only: bool = False,
+    with_tasks: bool = False,
+) -> RunResult:
+    result = _run_account_signin(index, account, client, query_only=query_only)
+    if not with_tasks or query_only or not result.ok:
+        return result
+    try:
+        tasks = run_task_center(account, client)
+        result.tasks = tasks
+        if tasks.get("claimed"):
+            result.message = "%s；任务中心领取 %d 项奖励" % (result.message, tasks["claimed"])
+        newbie = tasks.get("newbie") or {}
+        welfare = tasks.get("welfare") or {}
+        if newbie.get("claimed"):
+            result.detail_lines.append("新人礼包任务领取：%s" % ", ".join(newbie["claimed"]))
+        if welfare.get("claimed"):
+            result.detail_lines.append("福利领取：%s" % ", ".join(welfare["claimed"]))
+        for error in tasks.get("errors") or []:
+            result.detail_lines.append("任务中心：%s" % error)
+    except Exception as error:
+        result.detail_lines.append("任务中心失败：%s" % sanitize_message(error, account))
+    return result
+
+
 def build_summary(results: Sequence[RunResult]) -> Dict[str, Any]:
     counts: Dict[str, int] = {}
     for result in results:
@@ -796,6 +1022,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--api-base", default="", help="override API base URL")
     parser.add_argument("--wait-seconds", type=float, default=None, help="wait before balance readback")
     parser.add_argument("--no-notify", action="store_true", help="disable notifications")
+    parser.add_argument("--no-tasks", action="store_true", help="only check in; skip task center")
     parser.add_argument("--version", action="version", version=VERSION)
     return parser
 
@@ -837,7 +1064,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     for index, account in enumerate(accounts, 1):
         if index not in selected:
             continue
-        result = run_account(index, account, client, query_only=args.query)
+        result = run_account(
+            index,
+            account,
+            client,
+            query_only=args.query,
+            with_tasks=not args.no_tasks,
+        )
         results.append(result)
         emit(result.as_dict())
 
